@@ -33,8 +33,9 @@ public class ProxyUserLayer {
 
 	private ProxyTransactionLayer transactionLayer;
 
-	public ProxyUserLayer(int listenPort, boolean debug) throws SocketException, UnknownHostException {
-		this.transactionLayer = new ProxyTransactionLayer(listenPort, debug, this);
+	public ProxyUserLayer(int listenPort, boolean looseRouting, boolean debug)
+			throws SocketException, UnknownHostException {
+		this.transactionLayer = new ProxyTransactionLayer(listenPort, looseRouting, debug, this);
 	}
 
 	public void onRegisterReceived(RegisterMessage registerMessage) throws IOException {

@@ -5,6 +5,7 @@ import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.Scanner;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -49,6 +50,9 @@ public class UaUserLayer {
 	private int registerCSeq = 0;
 	private Timer registerTimer;
 	private CountDownLatch registered = new CountDownLatch(1);
+	private volatile boolean registeredOk = false;
+	private long registrationExpiresAt = 0;
+	private long lastRegisterSentAt = 0;
 
 	// Datos de la llamada actual
 	private boolean isCaller; // true: llamante; false: llamado
@@ -56,7 +60,8 @@ public class UaUserLayer {
 	private int callCSeq; // CSeq del INVITE; el BYE usa callCSeq + 1
 	private String peerName;
 	private String peerUri;
-	private String peerContact; // ip:puerto del otro extremo (el BYE y el ACK van directos)
+	private String peerContact; // ip:puerto del otro extremo (sin loose-routing)
+	private String peerRoute; // ip:puerto del proxy (con loose-routing)
 	private Timer ringTimer;
 
 	public UaUserLayer(String userName, String domain, int listenPort, String proxyAddress, int proxyPort,
@@ -87,28 +92,46 @@ public class UaUserLayer {
 		registered.await();
 	}
 
+	/** Comprueba que el registro este confirmado y no haya caducado. */
+	private boolean isRegistrationValid() {
+		return registeredOk && System.currentTimeMillis() < registrationExpiresAt;
+	}
+
+	/** Envia un nuevo REGISTER (o renovacion) invalidando el estado vigente hasta recibir 200 OK. */
 	private void sendRegister() throws IOException {
-		RegisterMessage registerMessage = new RegisterMessage();
-		registerMessage.setDestination("sip:" + domain);
-		registerMessage.setVias(new ArrayList<String>(Arrays.asList(this.myAddress + ":" + this.listenPort)));
-		registerMessage.setMaxForwards(70);
-		registerMessage.setToName(userName);
-		registerMessage.setToUri("sip:" + userName + "@" + domain);
-		registerMessage.setFromName(userName);
-		registerMessage.setFromUri("sip:" + userName + "@" + domain);
-		registerMessage.setCallId(registerCallId);
-		registerCSeq++;
-		registerMessage.setcSeqNumber(String.valueOf(registerCSeq));
-		registerMessage.setcSeqStr("REGISTER");
-		registerMessage.setContact(myAddress + ":" + listenPort);
-		registerMessage.setExpires(String.valueOf(registerTime));
-		registerMessage.setContentLength(0);
-		transactionLayer.register(registerMessage);
+		synchronized (transactionLayer) {
+			if (transactionLayer.isRegistering()) {
+				return;
+			}
+			registeredOk = false;
+			lastRegisterSentAt = System.currentTimeMillis();
+			RegisterMessage registerMessage = new RegisterMessage();
+			registerMessage.setDestination("sip:" + domain);
+			registerMessage.setVias(new ArrayList<String>(Arrays.asList(this.myAddress + ":" + this.listenPort)));
+			registerMessage.setMaxForwards(70);
+			registerMessage.setToName(userName);
+			registerMessage.setToUri("sip:" + userName + "@" + domain);
+			registerMessage.setFromName(userName);
+			registerMessage.setFromUri("sip:" + userName + "@" + domain);
+			registerMessage.setCallId(registerCallId);
+			registerCSeq++;
+			registerMessage.setcSeqNumber(String.valueOf(registerCSeq));
+			registerMessage.setcSeqStr("REGISTER");
+			registerMessage.setContact(myAddress + ":" + listenPort);
+			registerMessage.setExpires(String.valueOf(registerTime));
+			registerMessage.setContentLength(0);
+			transactionLayer.register(registerMessage);
+		}
 	}
 
 	// 200 OK al REGISTER: se permiten llamadas y se programa el siguiente registro al expirar este
 	public void onRegisterResponseReceived() {
+		registeredOk = true;
+		registrationExpiresAt = lastRegisterSentAt + registerTime * 1000L;
 		registered.countDown();
+		if (registerTimer != null) {
+			registerTimer.cancel();
+		}
 		registerTimer = new Timer(true);
 		registerTimer.schedule(new TimerTask() {
 			@Override
@@ -140,6 +163,7 @@ public class UaUserLayer {
 		peerName = inviteMessage.getFromName();
 		peerUri = inviteMessage.getFromUri();
 		peerContact = inviteMessage.getContact();
+		peerRoute = inviteMessage.getRecordRoute();
 		state = RINGING;
 		transactionLayer.sendRinging(); // 180 Ringing
 		startRingTimer();
@@ -219,6 +243,7 @@ public class UaUserLayer {
 	// 200 OK al INVITE (el ACK ya lo ha enviado la capa de transaccion)
 	public void onOKReceived(OKMessage okMessage) {
 		peerContact = okMessage.getContact();
+		peerRoute = okMessage.getRecordRoute();
 		state = IN_CALL;
 		System.out.println("Llamada establecida con " + peerName + ". Teclea BYE para finalizarla.");
 		runVitextClient();
@@ -252,14 +277,23 @@ public class UaUserLayer {
 		byeMessage.setcSeqStr("BYE");
 		byeMessage.setContentLength(0);
 		state = BYE_SENT;
-		// Sin loose-routing el BYE va extremo a extremo, al Contact del otro UA
-		String[] contact = peerContact.split(":");
-		transactionLayer.send(byeMessage, contact[0], Integer.parseInt(contact[1]));
+		if (peerRoute != null) {
+			// Con loose-routing el BYE lleva Route y pasa por el proxy
+			byeMessage.setRoute(peerRoute);
+			String[] target = peerRoute.split(":");
+			transactionLayer.send(byeMessage, target[0], Integer.parseInt(target[1]));
+		} else {
+			// Sin loose-routing el BYE va extremo a extremo, al Contact del otro UA
+			String[] contact = peerContact.split(":");
+			transactionLayer.send(byeMessage, contact[0], Integer.parseInt(contact[1]));
+		}
 	}
 
-	// BYE recibido del otro extremo: se contesta 200 OK y finaliza la llamada
+	// BYE recibido del otro extremo: valida estado, metodo y Call-ID antes de responder 200 OK
 	public void onByeReceived(ByeMessage byeMessage) throws IOException {
-		if ((state != IN_CALL && state != ANSWERED && state != BYE_SENT) || !byeMessage.getCallId().equals(callId)) {
+		if ((state != IN_CALL && state != ANSWERED && state != BYE_SENT)
+				|| !"BYE".equals(byeMessage.getcSeqStr())
+				|| !Objects.equals(byeMessage.getCallId(), callId)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -279,9 +313,12 @@ public class UaUserLayer {
 		endCall("Llamada finalizada por " + peerName + " (BYE recibido)");
 	}
 
-	// 200 OK a nuestro BYE
+	// 200 OK a nuestro BYE: valida estado, metodo, numero de CSeq (callCSeq + 1) y Call-ID
 	public void onByeOKReceived(OKMessage okMessage) {
-		if (state != BYE_SENT || !okMessage.getCallId().equals(callId)) {
+		if (state != BYE_SENT
+				|| !"BYE".equals(okMessage.getcSeqStr())
+				|| !Objects.equals(String.valueOf(callCSeq + 1), okMessage.getcSeqNumber())
+				|| !Objects.equals(okMessage.getCallId(), callId)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -291,6 +328,8 @@ public class UaUserLayer {
 	private void endCall(String message) {
 		stopVitextServer();
 		stopVitextClient();
+		peerContact = null;
+		peerRoute = null;
 		state = IDLE;
 		System.out.println(message);
 	}
@@ -369,6 +408,13 @@ public class UaUserLayer {
 	private void commandInvite(String[] parts) throws IOException {
 		if (state != IDLE) {
 			System.out.println("Error: solo se soporta una llamada simultaneamente");
+			return;
+		}
+		if (!isRegistrationValid()) {
+			// No se permite enviar INVITE si el registro ha caducado y no se ha confirmado el nuevo REGISTER
+			System.out.println(
+					"Error: el registro ha caducado y aun no se ha confirmado el nuevo REGISTER. INVITE no enviado.");
+			sendRegister();
 			return;
 		}
 		if (parts.length != 2) {

@@ -5,12 +5,16 @@ import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Timer;
 import java.util.TimerTask;
 
 import common.FindMyIPv4;
 import mensajesSIP.ACKMessage;
 import mensajesSIP.BusyHereMessage;
+import mensajesSIP.ByeMessage;
 import mensajesSIP.InviteMessage;
 import mensajesSIP.NotFoundMessage;
 import mensajesSIP.OKMessage;
@@ -37,10 +41,28 @@ public class ProxyTransactionLayer {
 
 	private ProxyUserLayer userLayer;
 	private ProxyTransportLayer transportLayer;
+	private boolean looseRouting;
 	private String myVia;
+
+	// Contexto de transaccion B en estado COMPLETED (por si A termina antes que B)
+	private static class CompletedBTransaction {
+		final InviteMessage inviteB;
+		final String addressB;
+		final int portB;
+		final Timer timer;
+
+		CompletedBTransaction(InviteMessage inviteB, String addressB, int portB, Timer timer) {
+			this.inviteB = inviteB;
+			this.addressB = addressB;
+			this.portB = portB;
+			this.timer = timer;
+		}
+	}
 
 	// Llamada en curso (callId == null: el proxy esta libre)
 	private String callId = null;
+	private String inviteCSeqNumber = null;
+	private String callerUri = null;
 	private String addressA;
 	private int portA;
 	private String addressB;
@@ -50,10 +72,12 @@ public class ProxyTransactionLayer {
 	private Timer retransmitTimerA;
 	private Timer terminateTimerA;
 	private Timer terminateTimerB;
+	private Map<String, CompletedBTransaction> completedBTransactions = new HashMap<String, CompletedBTransaction>();
 
-	public ProxyTransactionLayer(int listenPort, boolean debug, ProxyUserLayer userLayer)
+	public ProxyTransactionLayer(int listenPort, boolean looseRouting, boolean debug, ProxyUserLayer userLayer)
 			throws SocketException, UnknownHostException {
 		this.userLayer = userLayer;
+		this.looseRouting = looseRouting;
 		this.transportLayer = new ProxyTransportLayer(listenPort, debug, this);
 		this.myVia = FindMyIPv4.findMyIPv4Address().getHostAddress() + ":" + listenPort;
 	}
@@ -65,22 +89,28 @@ public class ProxyTransactionLayer {
 			handleInvite((InviteMessage) sipMessage);
 		} else if (sipMessage instanceof ACKMessage) {
 			handleACKMessage((ACKMessage) sipMessage);
+		} else if (sipMessage instanceof ByeMessage) {
+			handleByeMessage((ByeMessage) sipMessage);
 		} else if (sipMessage instanceof RingingMessage) {
 			handleRinging((RingingMessage) sipMessage);
 		} else if (sipMessage instanceof OKMessage) {
 			handleOKMessage((OKMessage) sipMessage);
 		} else if (sipMessage instanceof NotFoundMessage) {
 			NotFoundMessage m = (NotFoundMessage) sipMessage;
-			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getToName(), m.getToUri());
+			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getcSeqNumber(), m.getToName(),
+					m.getToUri());
 		} else if (sipMessage instanceof RequestTimeoutMessage) {
 			RequestTimeoutMessage m = (RequestTimeoutMessage) sipMessage;
-			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getToName(), m.getToUri());
+			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getcSeqNumber(), m.getToName(),
+					m.getToUri());
 		} else if (sipMessage instanceof BusyHereMessage) {
 			BusyHereMessage m = (BusyHereMessage) sipMessage;
-			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getToName(), m.getToUri());
+			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getcSeqNumber(), m.getToName(),
+					m.getToUri());
 		} else if (sipMessage instanceof ServiceUnavailableMessage) {
 			ServiceUnavailableMessage m = (ServiceUnavailableMessage) sipMessage;
-			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getToName(), m.getToUri());
+			handleFailureFromB(m, m.getVias(), m.getCallId(), m.getcSeqStr(), m.getcSeqNumber(), m.getToName(),
+					m.getToUri());
 		} else {
 			System.err.println("Unexpected message, throwing away");
 		}
@@ -110,13 +140,25 @@ public class ProxyTransactionLayer {
 		}
 	}
 
-	private boolean isCurrentInviteResponse(String messageCallId, String cSeqStr) {
-		return callId != null && callId.equals(messageCallId) && "INVITE".equals(cSeqStr);
+	/** Comprueba Call-ID, metodo INVITE y numero CSeq frente al INVITE en curso. */
+	private boolean isCurrentInviteResponse(String messageCallId, String cSeqStr, String cSeqNumber) {
+		return callId != null && callId.equals(messageCallId) && "INVITE".equals(cSeqStr)
+				&& Objects.equals(inviteCSeqNumber, cSeqNumber);
 	}
 
-	// El proxy queda libre al terminar la transaccion con A (sin loose-routing)
+	// El proxy queda libre al terminar la transaccion con A (sin loose-routing).
+	// Si la transaccion con B sigue en COMPLETED, conserva su contexto hasta que venza su temporizador.
 	private void callFinished() {
+		if (callId != null && stateB == COMPLETED && inviteB != null && terminateTimerB != null) {
+			completedBTransactions.put(callId,
+					new CompletedBTransaction(inviteB, addressB, portB, terminateTimerB));
+			terminateTimerB = null;
+			stateB = IDLE;
+			inviteB = null;
+		}
 		callId = null;
+		inviteCSeqNumber = null;
+		callerUri = null;
 		System.out.println("Llamada finalizada en el proxy: proxy libre");
 	}
 
@@ -155,6 +197,8 @@ public class ProxyTransactionLayer {
 		lastResponseA = null;
 		inviteB = null;
 		callId = invite.getCallId();
+		inviteCSeqNumber = invite.getcSeqNumber();
+		callerUri = invite.getFromUri();
 		addressA = origin[0];
 		portA = Integer.parseInt(origin[1]);
 		setStateA(PROCEEDING);
@@ -175,11 +219,14 @@ public class ProxyTransactionLayer {
 		userLayer.onInviteReceived(invite);
 	}
 
-	/** El TU decide reenviar el INVITE a B (ambos registrados). */
+	/** El TU decide reenviar el INVITE a B (ambos registrados), añadiendo Via y Record-Route si hay loose-routing. */
 	public synchronized void forwardInviteToB(InviteMessage invite, String address, int port) throws IOException {
 		addressB = address;
 		portB = port;
 		invite.addVia(myVia);
+		if (looseRouting) {
+			invite.setRecordRoute(myVia);
+		}
 		invite.setMaxForwards(invite.getMaxForwards() - 1);
 		inviteB = invite;
 		setStateB(CALLING);
@@ -200,7 +247,7 @@ public class ProxyTransactionLayer {
 	// ------------------------------------------------------------------
 
 	private void handleRinging(RingingMessage ringing) throws IOException {
-		if (!isCurrentInviteResponse(ringing.getCallId(), ringing.getcSeqStr())
+		if (!isCurrentInviteResponse(ringing.getCallId(), ringing.getcSeqStr(), ringing.getcSeqNumber())
 				|| (stateB != CALLING && stateB != PROCEEDING)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
@@ -211,70 +258,116 @@ public class ProxyTransactionLayer {
 	}
 
 	private void handleOKMessage(OKMessage ok) throws IOException {
-		if (!isCurrentInviteResponse(ok.getCallId(), ok.getcSeqStr())
+		// Con loose-routing, el 200 OK al BYE atraviesa el proxy y libera la llamada
+		if (looseRouting && callId != null && callId.equals(ok.getCallId()) && "BYE".equals(ok.getcSeqStr())) {
+			ok.getVias().remove(0);
+			String[] origin = ok.getVias().get(0).split(":");
+			transportLayer.send(ok, origin[0], Integer.parseInt(origin[1]));
+			callFinished();
+			return;
+		}
+		if (!isCurrentInviteResponse(ok.getCallId(), ok.getcSeqStr(), ok.getcSeqNumber())
 				|| (stateB != CALLING && stateB != PROCEEDING)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
-		// 200 OK: ambas transacciones terminan y el proxy queda libre.
-		// El ACK y el BYE iran extremo a extremo (sin loose-routing).
+		// 200 OK: ambas transacciones del INVITE terminan.
+		// Sin loose-routing el proxy queda libre; con loose-routing sigue en llamada hasta el 200 OK del BYE.
 		setStateB(TERMINATED);
 		ok.getVias().remove(0);
 		transportLayer.send(ok, addressA, portA);
 		setStateA(TERMINATED);
 		stopTimers();
-		callFinished();
+		if (!looseRouting) {
+			callFinished();
+		}
 	}
 
 	// 404 / 408 / 486 / 503 de B
 	private void handleFailureFromB(SIPMessage response, ArrayList<String> vias, String messageCallId,
-			String cSeqStr, String toName, String toUri) throws IOException {
-		if (!isCurrentInviteResponse(messageCallId, cSeqStr)) {
+			String cSeqStr, String cSeqNumber, String toName, String toUri) throws IOException {
+		if (!isCurrentInviteResponse(messageCallId, cSeqStr, cSeqNumber)) {
+			CompletedBTransaction completed = completedBTransactions.get(messageCallId);
+			if (completed != null && "INVITE".equals(cSeqStr)
+					&& Objects.equals(completed.inviteB.getcSeqNumber(), cSeqNumber)) {
+				// Retransmision de B tras liberar callId: se vuelve a enviar el ACK
+				sendAckToB(completed.inviteB, completed.addressB, completed.portB, toName, toUri);
+				return;
+			}
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
 		if (stateB == CALLING || stateB == PROCEEDING) {
-			sendAckToB(toName, toUri);
+			sendAckToB(inviteB, addressB, portB, toName, toUri);
 			setStateB(COMPLETED);
-			startTerminateTimerB();
+			startTerminateTimerB(messageCallId);
 			vias.remove(0);
 			sendFailureToA(response);
 		} else if (stateB == COMPLETED) {
 			// Retransmision de B: solo se repite el ACK
-			sendAckToB(toName, toUri);
+			sendAckToB(inviteB, addressB, portB, toName, toUri);
 		} else {
 			System.err.println("Unexpected message, throwing away");
 		}
 	}
 
-	private void sendAckToB(String toName, String toUri) throws IOException {
+	private void sendAckToB(InviteMessage targetInvite, String targetAddress, int targetPort, String toName,
+			String toUri) throws IOException {
 		ACKMessage ack = new ACKMessage();
-		ack.setDestination(inviteB.getDestination());
+		ack.setDestination(targetInvite.getDestination());
 		ack.setVias(new ArrayList<String>(Arrays.asList(myVia)));
 		ack.setMaxForwards(70);
 		ack.setToName(toName);
 		ack.setToUri(toUri);
-		ack.setFromName(inviteB.getFromName());
-		ack.setFromUri(inviteB.getFromUri());
-		ack.setCallId(inviteB.getCallId());
-		ack.setcSeqNumber(inviteB.getcSeqNumber());
+		ack.setFromName(targetInvite.getFromName());
+		ack.setFromUri(targetInvite.getFromUri());
+		ack.setCallId(targetInvite.getCallId());
+		ack.setcSeqNumber(targetInvite.getcSeqNumber());
 		ack.setcSeqStr("ACK");
 		ack.setContentLength(0);
-		transportLayer.send(ack, addressB, portB);
+		transportLayer.send(ack, targetAddress, targetPort);
 	}
 
 	// ------------------------------------------------------------------
-	// ACK de A (a una respuesta de error)
+	// ACK de A (a una respuesta de error o al 200 OK en loose-routing) y BYE
 	// ------------------------------------------------------------------
 
-	private void handleACKMessage(ACKMessage ack) {
-		if (callId != null && callId.equals(ack.getCallId()) && stateA == COMPLETED) {
-			stopRetransmitTimerA();
-			stopTerminateTimerA();
-			setStateA(TERMINATED);
-			callFinished();
-		} else {
+	private void handleACKMessage(ACKMessage ack) throws IOException {
+		if (callId != null && callId.equals(ack.getCallId()) && "ACK".equals(ack.getcSeqStr())
+				&& Objects.equals(inviteCSeqNumber, ack.getcSeqNumber())) {
+			if (stateA == COMPLETED) {
+				stopRetransmitTimerA();
+				stopTerminateTimerA();
+				setStateA(TERMINATED);
+				callFinished();
+				return;
+			}
+			if (looseRouting && stateA == TERMINATED) {
+				// ACK al 200 OK en loose-routing: elimina Route, añade Via y reenvia a B
+				ack.setRoute(null);
+				ack.addVia(myVia);
+				ack.setMaxForwards(ack.getMaxForwards() - 1);
+				transportLayer.send(ack, addressB, portB);
+				return;
+			}
+		}
+		System.err.println("Unexpected message, throwing away");
+	}
+
+	/** Reenvia el BYE entre A y B en modo loose-routing tras eliminar Route y añadir Via. */
+	private void handleByeMessage(ByeMessage bye) throws IOException {
+		if (!looseRouting || callId == null || !callId.equals(bye.getCallId())
+				|| !"BYE".equals(bye.getcSeqStr())) {
 			System.err.println("Unexpected message, throwing away");
+			return;
+		}
+		bye.setRoute(null);
+		bye.addVia(myVia);
+		bye.setMaxForwards(bye.getMaxForwards() - 1);
+		if (Objects.equals(bye.getFromUri(), callerUri)) {
+			transportLayer.send(bye, addressB, portB);
+		} else {
+			transportLayer.send(bye, addressA, portA);
 		}
 	}
 
@@ -326,19 +419,25 @@ public class ProxyTransactionLayer {
 		callFinished();
 	}
 
-	private void startTerminateTimerB() {
+	private void startTerminateTimerB(final String targetCallId) {
 		stopTerminateTimerB();
 		final Timer timer = new Timer(true);
 		terminateTimerB = timer;
 		timer.schedule(new TimerTask() {
 			@Override
 			public void run() {
-				onTerminateTimerB(timer);
+				onTerminateTimerB(timer, targetCallId);
 			}
 		}, TERMINATE_MS);
 	}
 
-	private synchronized void onTerminateTimerB(Timer timer) {
+	private synchronized void onTerminateTimerB(Timer timer, String targetCallId) {
+		CompletedBTransaction completed = completedBTransactions.get(targetCallId);
+		if (completed != null && completed.timer == timer) {
+			completedBTransactions.remove(targetCallId);
+			System.out.println("[B] Transaccion con B (llamado): COMPLETED -> TERMINATED");
+			return;
+		}
 		if (timer != terminateTimerB || stateB != COMPLETED) {
 			return;
 		}

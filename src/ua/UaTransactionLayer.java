@@ -3,6 +3,9 @@ package ua;
 import java.io.IOException;
 import java.net.SocketException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Timer;
 import java.util.TimerTask;
 
@@ -42,6 +45,8 @@ public class UaTransactionLayer {
 	private SIPMessage lastResponse; // llamado: ultima respuesta final enviada (se retransmite cada 200 ms)
 	private Timer retransmitTimer;
 	private Timer terminateTimer;
+	// Transacciones llamante en estado COMPLETED cuyo contexto se conserva 1 s si se inicia otra llamada
+	private Map<String, InviteMessage> completedCallerInvites = new HashMap<String, InviteMessage>();
 
 	// Transaccion REGISTER (independiente de la del INVITE, para que el
 	// re-registro periodico no interfiera con una llamada en curso)
@@ -64,26 +69,26 @@ public class UaTransactionLayer {
 			userLayer.onByeReceived((ByeMessage) sipMessage);
 		} else if (sipMessage instanceof TryingMessage) {
 			TryingMessage trying = (TryingMessage) sipMessage;
-			handleProvisional(trying.getCallId(), trying.getcSeqStr(), "100 Trying");
+			handleProvisional(trying.getCallId(), trying.getcSeqStr(), trying.getcSeqNumber(), "100 Trying");
 		} else if (sipMessage instanceof RingingMessage) {
 			RingingMessage ringing = (RingingMessage) sipMessage;
-			handleProvisional(ringing.getCallId(), ringing.getcSeqStr(), "180 Ringing");
+			handleProvisional(ringing.getCallId(), ringing.getcSeqStr(), ringing.getcSeqNumber(), "180 Ringing");
 		} else if (sipMessage instanceof OKMessage) {
 			handleOKMessage((OKMessage) sipMessage);
 		} else if (sipMessage instanceof NotFoundMessage) {
 			handleNotFoundMessage((NotFoundMessage) sipMessage);
 		} else if (sipMessage instanceof RequestTimeoutMessage) {
 			RequestTimeoutMessage timeout = (RequestTimeoutMessage) sipMessage;
-			handleFailure(timeout.getCallId(), timeout.getcSeqStr(), timeout.getToName(), timeout.getToUri(),
-					"408 Request Timeout");
+			handleFailure(timeout.getCallId(), timeout.getcSeqStr(), timeout.getcSeqNumber(), timeout.getToName(),
+					timeout.getToUri(), "408 Request Timeout");
 		} else if (sipMessage instanceof BusyHereMessage) {
 			BusyHereMessage busy = (BusyHereMessage) sipMessage;
-			handleFailure(busy.getCallId(), busy.getcSeqStr(), busy.getToName(), busy.getToUri(),
-					"486 Busy Here");
+			handleFailure(busy.getCallId(), busy.getcSeqStr(), busy.getcSeqNumber(), busy.getToName(),
+					busy.getToUri(), "486 Busy Here");
 		} else if (sipMessage instanceof ServiceUnavailableMessage) {
 			ServiceUnavailableMessage unavailable = (ServiceUnavailableMessage) sipMessage;
-			handleFailure(unavailable.getCallId(), unavailable.getcSeqStr(), unavailable.getToName(),
-					unavailable.getToUri(), "503 Service Unavailable");
+			handleFailure(unavailable.getCallId(), unavailable.getcSeqStr(), unavailable.getcSeqNumber(),
+					unavailable.getToName(), unavailable.getToUri(), "503 Service Unavailable");
 		} else {
 			System.err.println("Unexpected message, throwing away");
 		}
@@ -110,6 +115,20 @@ public class UaTransactionLayer {
 	// ------------------------------------------------------------------
 
 	public synchronized void call(InviteMessage inviteMessage) throws IOException {
+		if (state == COMPLETED && caller && invite != null) {
+			// Conservar el contexto de la transaccion anterior en COMPLETED hasta que venza 1 s
+			final String prevCallId = invite.getCallId();
+			completedCallerInvites.put(prevCallId, invite);
+			Timer cleanupTimer = new Timer(true);
+			cleanupTimer.schedule(new TimerTask() {
+				@Override
+				public void run() {
+					synchronized (UaTransactionLayer.this) {
+						completedCallerInvites.remove(prevCallId);
+					}
+				}
+			}, TERMINATE_MS);
+		}
 		stopTimers();
 		caller = true;
 		invite = inviteMessage;
@@ -118,13 +137,15 @@ public class UaTransactionLayer {
 		transportLayer.sendToProxy(inviteMessage);
 	}
 
-	private boolean isCurrentCall(String callId, String cSeqStr) {
-		return caller && invite != null && "INVITE".equals(cSeqStr) && callId.equals(invite.getCallId());
+	/** Comprueba Call-ID, metodo INVITE y numero CSeq frente a la transaccion llamante activa. */
+	private boolean isCurrentCall(String callId, String cSeqStr, String cSeqNumber) {
+		return caller && invite != null && "INVITE".equals(cSeqStr) && Objects.equals(callId, invite.getCallId())
+				&& Objects.equals(cSeqNumber, invite.getcSeqNumber());
 	}
 
 	// 100 Trying / 180 Ringing
-	private void handleProvisional(String callId, String cSeqStr, String description) {
-		if (!isCurrentCall(callId, cSeqStr) || (state != CALLING && state != PROCEEDING)) {
+	private void handleProvisional(String callId, String cSeqStr, String cSeqNumber, String description) {
+		if (!isCurrentCall(callId, cSeqStr, cSeqNumber) || (state != CALLING && state != PROCEEDING)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -133,9 +154,16 @@ public class UaTransactionLayer {
 	}
 
 	// 404 / 408 / 486 / 503 a nuestro INVITE: se envia ACK al proxy
-	private void handleFailure(String callId, String cSeqStr, String toName, String toUri, String description)
-			throws IOException {
-		if (!isCurrentCall(callId, cSeqStr)) {
+	private void handleFailure(String callId, String cSeqStr, String cSeqNumber, String toName, String toUri,
+			String description) throws IOException {
+		if (!isCurrentCall(callId, cSeqStr, cSeqNumber)) {
+			// Si pertenece a una llamada anterior aun en COMPLETED, reenvia su ACK sin afectar a la actual
+			InviteMessage prevInvite = completedCallerInvites.get(callId);
+			if (prevInvite != null && "INVITE".equals(cSeqStr)
+					&& Objects.equals(cSeqNumber, prevInvite.getcSeqNumber())) {
+				transportLayer.sendToProxy(buildAck(prevInvite, toName, toUri));
+				return;
+			}
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -157,24 +185,25 @@ public class UaTransactionLayer {
 		}
 	}
 
-	private ACKMessage buildAck(String toName, String toUri) {
+	/** Construye un ACK conservando el numero CSeq del INVITE original. */
+	private ACKMessage buildAck(InviteMessage targetInvite, String toName, String toUri) {
 		ACKMessage ack = new ACKMessage();
-		ack.setDestination(invite.getDestination());
-		ack.setVias(new ArrayList<String>(invite.getVias()));
+		ack.setDestination(targetInvite.getDestination());
+		ack.setVias(new ArrayList<String>(targetInvite.getVias()));
 		ack.setMaxForwards(70);
 		ack.setToName(toName);
 		ack.setToUri(toUri);
-		ack.setFromName(invite.getFromName());
-		ack.setFromUri(invite.getFromUri());
-		ack.setCallId(invite.getCallId());
-		ack.setcSeqNumber(invite.getcSeqNumber()); // el ACK conserva el CSeq del INVITE
+		ack.setFromName(targetInvite.getFromName());
+		ack.setFromUri(targetInvite.getFromUri());
+		ack.setCallId(targetInvite.getCallId());
+		ack.setcSeqNumber(targetInvite.getcSeqNumber()); // el ACK conserva el CSeq del INVITE
 		ack.setcSeqStr("ACK");
 		ack.setContentLength(0);
 		return ack;
 	}
 
 	private void sendAckToProxy(String toName, String toUri) throws IOException {
-		transportLayer.sendToProxy(buildAck(toName, toUri));
+		transportLayer.sendToProxy(buildAck(invite, toName, toUri));
 	}
 
 	// ------------------------------------------------------------------
@@ -227,6 +256,10 @@ public class UaTransactionLayer {
 		ringing.setcSeqNumber(invite.getcSeqNumber());
 		ringing.setcSeqStr(invite.getcSeqStr());
 		ringing.setContact(userLayer.getContact());
+		// En loose-routing se propaga Record-Route recibido en el INVITE
+		if (invite.getRecordRoute() != null) {
+			ringing.setRecordRoute(invite.getRecordRoute());
+		}
 		ringing.setContentLength(0);
 		transportLayer.sendToProxy(ringing);
 	}
@@ -246,6 +279,10 @@ public class UaTransactionLayer {
 		ok.setcSeqNumber(invite.getcSeqNumber());
 		ok.setcSeqStr(invite.getcSeqStr());
 		ok.setContact(userLayer.getContact());
+		// En loose-routing se propaga Record-Route recibido en el INVITE
+		if (invite.getRecordRoute() != null) {
+			ok.setRecordRoute(invite.getRecordRoute());
+		}
 		ok.setContentLength(sdpMessage.toStringMessage().getBytes().length);
 		ok.setSdp(sdpMessage);
 		transportLayer.sendToProxy(ok);
@@ -298,7 +335,8 @@ public class UaTransactionLayer {
 	}
 
 	private void handleACKMessage(ACKMessage ack) {
-		if (caller || invite == null || !ack.getCallId().equals(invite.getCallId())) {
+		if (caller || invite == null || !Objects.equals(ack.getCallId(), invite.getCallId())
+				|| !"ACK".equals(ack.getcSeqStr()) || !Objects.equals(ack.getcSeqNumber(), invite.getcSeqNumber())) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
@@ -319,18 +357,26 @@ public class UaTransactionLayer {
 	// ------------------------------------------------------------------
 
 	private void handleOKMessage(OKMessage okMessage) throws IOException {
-		if (isRegisterResponse(okMessage.getcSeqStr(), okMessage.getcSeqNumber())) {
+		if (isRegisterResponse(okMessage.getCallId(), okMessage.getcSeqStr(), okMessage.getcSeqNumber())) {
 			stopRetryTimer();
 			registering = false;
 			System.out.println("Registro completado: UA registrado.");
 			userLayer.onRegisterResponseReceived();
-		} else if (isCurrentCall(okMessage.getCallId(), okMessage.getcSeqStr())
+		} else if (isCurrentCall(okMessage.getCallId(), okMessage.getcSeqStr(), okMessage.getcSeqNumber())
 				&& (state == CALLING || state == PROCEEDING)) {
 			setState(TERMINATED);
-			// El ACK al 200 OK va extremo a extremo, al Contact del llamado
-			ACKMessage ack = buildAck(okMessage.getToName(), okMessage.getToUri());
-			String[] contact = okMessage.getContact().split(":");
-			transportLayer.send(ack, contact[0], Integer.parseInt(contact[1]));
+			ACKMessage ack = buildAck(invite, okMessage.getToName(), okMessage.getToUri());
+			String route = okMessage.getRecordRoute();
+			if (route != null) {
+				// Con loose-routing el ACK lleva Route y pasa por el proxy
+				ack.setRoute(route);
+				String[] target = route.split(":");
+				transportLayer.send(ack, target[0], Integer.parseInt(target[1]));
+			} else {
+				// Sin loose-routing el ACK al 200 OK va extremo a extremo, al Contact del llamado
+				String[] contact = okMessage.getContact().split(":");
+				transportLayer.send(ack, contact[0], Integer.parseInt(contact[1]));
+			}
 			userLayer.onOKReceived(okMessage);
 		} else if ("BYE".equals(okMessage.getcSeqStr())) {
 			userLayer.onByeOKReceived(okMessage);
@@ -340,13 +386,14 @@ public class UaTransactionLayer {
 	}
 
 	private void handleNotFoundMessage(NotFoundMessage notFoundMessage) throws IOException {
-		if (isRegisterResponse(notFoundMessage.getcSeqStr(), notFoundMessage.getcSeqNumber())) {
+		if (isRegisterResponse(notFoundMessage.getCallId(), notFoundMessage.getcSeqStr(),
+				notFoundMessage.getcSeqNumber())) {
 			stopRetryTimer();
 			registering = false;
 			userLayer.onRegisterNotFound();
 		} else {
-			handleFailure(notFoundMessage.getCallId(), notFoundMessage.getcSeqStr(), notFoundMessage.getToName(),
-					notFoundMessage.getToUri(), "404 Not Found");
+			handleFailure(notFoundMessage.getCallId(), notFoundMessage.getcSeqStr(), notFoundMessage.getcSeqNumber(),
+					notFoundMessage.getToName(), notFoundMessage.getToUri(), "404 Not Found");
 		}
 	}
 
@@ -420,8 +467,14 @@ public class UaTransactionLayer {
 	// REGISTER
 	// ------------------------------------------------------------------
 
-	private boolean isRegisterResponse(String cSeqStr, String cSeqNumber) {
-		return registering && "REGISTER".equals(cSeqStr) && lastRegister.getcSeqNumber().equals(cSeqNumber);
+	public synchronized boolean isRegistering() {
+		return registering;
+	}
+
+	/** Correlaciona Call-ID, metodo REGISTER y numero CSeq con el ultimo REGISTER pendiente. */
+	private boolean isRegisterResponse(String callId, String cSeqStr, String cSeqNumber) {
+		return registering && lastRegister != null && Objects.equals(callId, lastRegister.getCallId())
+				&& "REGISTER".equals(cSeqStr) && Objects.equals(cSeqNumber, lastRegister.getcSeqNumber());
 	}
 
 	// Envia el REGISTER y lo reenvia cada 2 s hasta recibir respuesta del proxy
