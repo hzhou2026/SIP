@@ -60,6 +60,7 @@ public class UaUserLayer {
 	private String peerContact; // ip:puerto del otro extremo (sin loose-routing)
 	private String peerRoute; // ip:puerto del proxy (con loose-routing)
 	private Timer ringTimer;
+	private String pendingDestination = null; // INVITE a la espera del nuevo registro
 	private boolean exitRequested = false; // se ha tecleado salir/exit
 
 	public UaUserLayer(String userName, String domain, int listenPort, String proxyAddress, int proxyPort,
@@ -145,6 +146,24 @@ public class UaUserLayer {
 				}
 			}
 		}, registerTime * 1000L);
+		sendPendingInvite();
+	}
+
+	private void sendPendingInvite() {
+		String destination = pendingDestination;
+		pendingDestination = null;
+		if (destination == null) {
+			return;
+		}
+		if (state != IDLE) {
+			System.out.println("INVITE a " + destination + " descartado: ya hay otra llamada");
+			return;
+		}
+		try {
+			invite(destination);
+		} catch (IOException e) {
+			System.err.println(e.getMessage());
+		}
 	}
 
 	// 404 al REGISTER: usuario no permitido, el UA finaliza
@@ -293,6 +312,7 @@ public class UaUserLayer {
 	public void onByeReceived(ByeMessage byeMessage) throws IOException {
 		if ((state != IN_CALL && state != ANSWERED && state != BYE_SENT)
 				|| !"BYE".equals(byeMessage.getcSeqStr())
+				|| !Objects.equals(String.valueOf(callCSeq + 1), byeMessage.getcSeqNumber())
 				|| !Objects.equals(byeMessage.getCallId(), callId)) {
 			System.err.println("Unexpected message, throwing away");
 			return;
@@ -448,25 +468,32 @@ public class UaUserLayer {
 			System.out.println("Error: solo se soporta una llamada simultaneamente");
 			return;
 		}
-		if (!isRegistrationValid()) {
-			// No se permite enviar INVITE si el registro ha caducado y no se ha confirmado el nuevo REGISTER
-			System.out.println(
-					"Error: el registro ha caducado y aun no se ha confirmado el nuevo REGISTER. INVITE no enviado.");
-			sendRegister();
-			return;
-		}
 		if (parts.length != 2) {
 			System.out.println("Uso: INVITE usuarioDestino");
 			return;
 		}
+		if (!parts[1].matches("\\w+")) {
+			System.out.println("Error: usuario destino no valido (solo letras, numeros y _)");
+			return;
+		}
+		if (!isRegistrationValid()) {
+			// El INVITE se envia cuando llegue el 200 OK del nuevo REGISTER
+			System.out.println("Registro caducado: se registra de nuevo y despues se envia el INVITE.");
+			pendingDestination = parts[1];
+			sendRegister();
+			return;
+		}
+		invite(parts[1]);
+	}
 
+	private void invite(String destination) throws IOException {
 		System.out.println("Inviting...");
 
 		isCaller = true;
 		callId = UUID.randomUUID().toString();
 		callCSeq = 1;
-		peerName = parts[1];
-		peerUri = "sip:" + parts[1] + "@" + domain;
+		peerName = destination;
+		peerUri = "sip:" + destination + "@" + domain;
 
 		SDPMessage sdpMessage = new SDPMessage();
 		sdpMessage.setIp(this.myAddress);

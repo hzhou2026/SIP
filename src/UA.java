@@ -28,6 +28,10 @@ public class UA {
 			userName = rawUser.substring(0, atIdx);
 		}
 
+		if (!userName.matches("\\w+") || !domain.matches("[\\w\\.]+")) {
+			exitWithError("usuarioSIP solo admite letras, numeros y _ (y puntos en el dominio): '" + args[0] + "'.");
+		}
+
 		int listenPort = parsePort(args[1], "puertoEscuchaUA");
 		String proxyAddress = args[2].trim();
 		if (proxyAddress.isEmpty() || proxyAddress.matches(".*\\s+.*")) {

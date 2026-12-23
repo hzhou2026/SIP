@@ -36,6 +36,8 @@ public class ProxyTransactionLayer {
 	private static final String[] STATE_NAMES = { "IDLE", "CALLING", "PROCEEDING", "COMPLETED", "TERMINATED" };
 	private static final int RETRANSMIT_MS = 200;
 	private static final int TERMINATE_MS = 1000;
+	// Mayor que los 10 s que espera el UA llamado antes de responder 408
+	private static final int NO_ANSWER_MS = 15000;
 	private int stateA = IDLE;
 	private int stateB = IDLE;
 
@@ -62,6 +64,7 @@ public class ProxyTransactionLayer {
 	// Llamada en curso (callId == null: el proxy esta libre)
 	private String callId = null;
 	private String inviteCSeqNumber = null;
+	private String byeCSeqNumber = null; // CSeq del BYE reenviado (loose-routing)
 	private String callerUri = null;
 	private String addressA;
 	private int portA;
@@ -72,6 +75,7 @@ public class ProxyTransactionLayer {
 	private Timer retransmitTimerA;
 	private Timer terminateTimerA;
 	private Timer terminateTimerB;
+	private Timer noAnswerTimer; // B no da respuesta final (UA cerrado o inaccesible)
 	private Map<String, CompletedBTransaction> completedBTransactions = new HashMap<String, CompletedBTransaction>();
 
 	public ProxyTransactionLayer(int listenPort, boolean looseRouting, boolean debug, ProxyUserLayer userLayer)
@@ -158,6 +162,7 @@ public class ProxyTransactionLayer {
 		}
 		callId = null;
 		inviteCSeqNumber = null;
+		byeCSeqNumber = null;
 		callerUri = null;
 		System.out.println("Llamada finalizada en el proxy: proxy libre");
 	}
@@ -231,6 +236,7 @@ public class ProxyTransactionLayer {
 		inviteB = invite;
 		setStateB(CALLING);
 		transportLayer.send(invite, addressB, portB);
+		startNoAnswerTimer();
 	}
 
 	/** El TU responde con un error (404) al llamante: Completed, se espera el ACK. */
@@ -259,7 +265,8 @@ public class ProxyTransactionLayer {
 
 	private void handleOKMessage(OKMessage ok) throws IOException {
 		// Con loose-routing, el 200 OK al BYE atraviesa el proxy y libera la llamada
-		if (looseRouting && callId != null && callId.equals(ok.getCallId()) && "BYE".equals(ok.getcSeqStr())) {
+		if (looseRouting && callId != null && callId.equals(ok.getCallId()) && "BYE".equals(ok.getcSeqStr())
+				&& Objects.equals(byeCSeqNumber, ok.getcSeqNumber())) {
 			ok.getVias().remove(0);
 			String[] origin = ok.getVias().get(0).split(":");
 			transportLayer.send(ok, origin[0], Integer.parseInt(origin[1]));
@@ -298,6 +305,7 @@ public class ProxyTransactionLayer {
 			return;
 		}
 		if (stateB == CALLING || stateB == PROCEEDING) {
+			stopNoAnswerTimer();
 			sendAckToB(inviteB, addressB, portB, toName, toUri);
 			setStateB(COMPLETED);
 			startTerminateTimerB(messageCallId);
@@ -357,10 +365,12 @@ public class ProxyTransactionLayer {
 	/** Reenvia el BYE entre A y B en modo loose-routing tras eliminar Route y añadir Via. */
 	private void handleByeMessage(ByeMessage bye) throws IOException {
 		if (!looseRouting || callId == null || !callId.equals(bye.getCallId())
-				|| !"BYE".equals(bye.getcSeqStr())) {
+				|| !"BYE".equals(bye.getcSeqStr())
+				|| Integer.parseInt(bye.getcSeqNumber()) != Integer.parseInt(inviteCSeqNumber) + 1) {
 			System.err.println("Unexpected message, throwing away");
 			return;
 		}
+		byeCSeqNumber = bye.getcSeqNumber();
 		bye.setRoute(null);
 		bye.addVia(myVia);
 		bye.setMaxForwards(bye.getMaxForwards() - 1);
@@ -374,6 +384,53 @@ public class ProxyTransactionLayer {
 	// ------------------------------------------------------------------
 	// Temporizadores
 	// ------------------------------------------------------------------
+
+	private void startNoAnswerTimer() {
+		stopNoAnswerTimer();
+		final Timer timer = new Timer(true);
+		noAnswerTimer = timer;
+		timer.schedule(new TimerTask() {
+			@Override
+			public void run() {
+				onNoAnswerTimer(timer);
+			}
+		}, NO_ANSWER_MS);
+	}
+
+	// Sin respuesta final de B: se responde 408 a A y la llamada se libera con su ACK o tras 1 s
+	private synchronized void onNoAnswerTimer(Timer timer) {
+		if (timer != noAnswerTimer || (stateB != CALLING && stateB != PROCEEDING)) {
+			return;
+		}
+		stopNoAnswerTimer();
+		System.out.println("El llamado no responde: se envia 408 Request Timeout al llamante");
+		setStateB(TERMINATED);
+		RequestTimeoutMessage response = new RequestTimeoutMessage();
+		ArrayList<String> vias = new ArrayList<String>(inviteB.getVias());
+		vias.remove(0); // Via del proxy
+		response.setVias(vias);
+		response.setToName(inviteB.getToName());
+		response.setToUri(inviteB.getToUri());
+		response.setFromName(inviteB.getFromName());
+		response.setFromUri(inviteB.getFromUri());
+		response.setCallId(inviteB.getCallId());
+		response.setcSeqNumber(inviteB.getcSeqNumber());
+		response.setcSeqStr("INVITE");
+		response.setContentLength(0);
+		try {
+			sendFailureToA(response);
+		} catch (IOException e) {
+			System.err.println(e.getMessage());
+			callFinished();
+		}
+	}
+
+	private void stopNoAnswerTimer() {
+		if (noAnswerTimer != null) {
+			noAnswerTimer.cancel();
+			noAnswerTimer = null;
+		}
+	}
 
 	private void startRetransmitTimerA() {
 		stopRetransmitTimerA();
@@ -466,6 +523,7 @@ public class ProxyTransactionLayer {
 	}
 
 	private void stopTimers() {
+		stopNoAnswerTimer();
 		stopRetransmitTimerA();
 		stopTerminateTimerA();
 		stopTerminateTimerB();

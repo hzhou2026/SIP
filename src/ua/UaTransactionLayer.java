@@ -48,6 +48,18 @@ public class UaTransactionLayer {
 	// Transacciones llamante en estado COMPLETED cuyo contexto se conserva 1 s si se inicia otra llamada
 	private Map<String, InviteMessage> completedCallerInvites = new HashMap<String, InviteMessage>();
 
+	// Errores enviados como llamado que siguen retransmitiendose tras iniciar otra llamada
+	private Map<String, CompletedResponse> completedResponses = new HashMap<String, CompletedResponse>();
+
+	private static class CompletedResponse {
+		final String cSeqNumber;
+		final Timer timer = new Timer(true);
+
+		CompletedResponse(String cSeqNumber) {
+			this.cSeqNumber = cSeqNumber;
+		}
+	}
+
 	// Transaccion REGISTER (independiente de la del INVITE, para que el
 	// re-registro periodico no interfiera con una llamada en curso)
 	private boolean registering = false;
@@ -129,12 +141,44 @@ public class UaTransactionLayer {
 				}
 			}, TERMINATE_MS);
 		}
+		if (state == COMPLETED && !caller && lastResponse != null) {
+			keepCompletedResponse(invite, lastResponse);
+		}
 		stopTimers();
 		caller = true;
 		invite = inviteMessage;
 		lastResponse = null;
 		setState(CALLING);
 		transportLayer.sendToProxy(inviteMessage);
+	}
+
+	// Sigue retransmitiendo cada 200 ms hasta recibir su ACK o hasta que pase 1 s
+	private void keepCompletedResponse(InviteMessage oldInvite, final SIPMessage response) {
+		final String oldCallId = oldInvite.getCallId();
+		final CompletedResponse completed = new CompletedResponse(oldInvite.getcSeqNumber());
+		completedResponses.put(oldCallId, completed);
+		completed.timer.schedule(new TimerTask() {
+			private int ticks = 0;
+
+			@Override
+			public void run() {
+				synchronized (UaTransactionLayer.this) {
+					if (completedResponses.get(oldCallId) != completed) {
+						return;
+					}
+					if (++ticks * RETRANSMIT_MS >= TERMINATE_MS) {
+						completedResponses.remove(oldCallId);
+						completed.timer.cancel();
+						return;
+					}
+					try {
+						transportLayer.sendToProxy(response);
+					} catch (IOException e) {
+						System.err.println(e.getMessage());
+					}
+				}
+			}
+		}, RETRANSMIT_MS, RETRANSMIT_MS);
 	}
 
 	/** Comprueba Call-ID, metodo INVITE y numero CSeq frente a la transaccion llamante activa. */
@@ -335,6 +379,13 @@ public class UaTransactionLayer {
 	}
 
 	private void handleACKMessage(ACKMessage ack) {
+		CompletedResponse completed = completedResponses.get(ack.getCallId());
+		if (completed != null && "ACK".equals(ack.getcSeqStr())
+				&& Objects.equals(ack.getcSeqNumber(), completed.cSeqNumber)) {
+			completedResponses.remove(ack.getCallId());
+			completed.timer.cancel();
+			return;
+		}
 		if (caller || invite == null || !Objects.equals(ack.getCallId(), invite.getCallId())
 				|| !"ACK".equals(ack.getcSeqStr()) || !Objects.equals(ack.getcSeqNumber(), invite.getcSeqNumber())) {
 			System.err.println("Unexpected message, throwing away");
