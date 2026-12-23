@@ -501,7 +501,7 @@ public abstract class SIPMessage {
      * @return 
      */
     private static String parseRecordRoute(String recordRoute) throws SIPException{
-        Pattern pattern = Pattern.compile("Record-Route: ([\\w\\.\\:\\,\\s@]+)");
+        Pattern pattern = Pattern.compile("Record-Route: ([\\w\\.\\:\\,\\s@;]+)");
         Matcher matcher = pattern.matcher(recordRoute);
         if(matcher.matches()){
             return  matcher.group(1);
@@ -517,7 +517,7 @@ public abstract class SIPMessage {
      * @return 
      */
     private static String parseRoute(String route) throws SIPException{
-        Pattern pattern = Pattern.compile("Route: ([\\w\\.\\:\\s\\,@]+)");
+        Pattern pattern = Pattern.compile("Route: ([\\w\\.\\:\\s\\,@;]+)");
         Matcher matcher = pattern.matcher(route);
         if(matcher.matches()){
             return  matcher.group(1);

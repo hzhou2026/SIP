@@ -39,9 +39,6 @@ public class UaUserLayer {
 	private int rtpPort;
 	private int listenPort;
 
-	private Process vitextClient = null;
-	private Process vitextServer = null;
-
 	// Datos de registro
 	private String userName;
 	private String domain;
@@ -63,6 +60,7 @@ public class UaUserLayer {
 	private String peerContact; // ip:puerto del otro extremo (sin loose-routing)
 	private String peerRoute; // ip:puerto del proxy (con loose-routing)
 	private Timer ringTimer;
+	private boolean exitRequested = false; // se ha tecleado salir/exit
 
 	public UaUserLayer(String userName, String domain, int listenPort, String proxyAddress, int proxyPort,
 			boolean debug, int registerTime) throws SocketException, UnknownHostException {
@@ -105,23 +103,27 @@ public class UaUserLayer {
 			}
 			registeredOk = false;
 			lastRegisterSentAt = System.currentTimeMillis();
-			RegisterMessage registerMessage = new RegisterMessage();
-			registerMessage.setDestination("sip:" + domain);
-			registerMessage.setVias(new ArrayList<String>(Arrays.asList(this.myAddress + ":" + this.listenPort)));
-			registerMessage.setMaxForwards(70);
-			registerMessage.setToName(userName);
-			registerMessage.setToUri("sip:" + userName + "@" + domain);
-			registerMessage.setFromName(userName);
-			registerMessage.setFromUri("sip:" + userName + "@" + domain);
-			registerMessage.setCallId(registerCallId);
-			registerCSeq++;
-			registerMessage.setcSeqNumber(String.valueOf(registerCSeq));
-			registerMessage.setcSeqStr("REGISTER");
-			registerMessage.setContact(myAddress + ":" + listenPort);
-			registerMessage.setExpires(String.valueOf(registerTime));
-			registerMessage.setContentLength(0);
-			transactionLayer.register(registerMessage);
+			transactionLayer.register(buildRegister(registerTime));
 		}
+	}
+
+	private RegisterMessage buildRegister(int expires) {
+		RegisterMessage registerMessage = new RegisterMessage();
+		registerMessage.setDestination("sip:" + domain);
+		registerMessage.setVias(new ArrayList<String>(Arrays.asList(this.myAddress + ":" + this.listenPort)));
+		registerMessage.setMaxForwards(70);
+		registerMessage.setToName(userName);
+		registerMessage.setToUri("sip:" + userName + "@" + domain);
+		registerMessage.setFromName(userName);
+		registerMessage.setFromUri("sip:" + userName + "@" + domain);
+		registerMessage.setCallId(registerCallId);
+		registerCSeq++;
+		registerMessage.setcSeqNumber(String.valueOf(registerCSeq));
+		registerMessage.setcSeqStr("REGISTER");
+		registerMessage.setContact(myAddress + ":" + listenPort);
+		registerMessage.setExpires(String.valueOf(expires));
+		registerMessage.setContentLength(0);
+		return registerMessage;
 	}
 
 	// 200 OK al REGISTER: se permiten llamadas y se programa el siguiente registro al expirar este
@@ -215,7 +217,6 @@ public class UaUserLayer {
 			sdpMessage.setOptions(RTPFLOWS);
 			state = ANSWERED;
 			transactionLayer.sendOK(sdpMessage);
-			runVitextServer();
 		} else {
 			state = IDLE;
 			System.out.println("Llamada rechazada: se responde 486 Busy Here");
@@ -246,7 +247,6 @@ public class UaUserLayer {
 		peerRoute = okMessage.getRecordRoute();
 		state = IN_CALL;
 		System.out.println("Llamada establecida con " + peerName + ". Teclea BYE para finalizarla.");
-		runVitextClient();
 	}
 
 	// 404 / 408 / 486 / 503 al INVITE
@@ -280,7 +280,7 @@ public class UaUserLayer {
 		if (peerRoute != null) {
 			// Con loose-routing el BYE lleva Route y pasa por el proxy
 			byeMessage.setRoute(peerRoute);
-			String[] target = peerRoute.split(":");
+			String[] target = peerRoute.trim().split(";")[0].split(":"); // sin el parametro ;lr
 			transactionLayer.send(byeMessage, target[0], Integer.parseInt(target[1]));
 		} else {
 			// Sin loose-routing el BYE va extremo a extremo, al Contact del otro UA
@@ -326,12 +326,48 @@ public class UaUserLayer {
 	}
 
 	private void endCall(String message) {
-		stopVitextServer();
-		stopVitextClient();
 		peerContact = null;
 		peerRoute = null;
 		state = IDLE;
 		System.out.println(message);
+		if (exitRequested) {
+			exit();
+		}
+	}
+
+	// ------------------------------------------------------------------
+	// Salir
+	// ------------------------------------------------------------------
+
+	// Con llamada activa envia el BYE y sale al recibir el 200 OK. Si hay una
+	// senalizacion a medias avisa, y una segunda orden fuerza la salida.
+	private void commandExit() throws IOException {
+		boolean repeated = exitRequested;
+		exitRequested = true;
+		if (state == IDLE || repeated) {
+			exit();
+		} else if (state == RINGING) {
+			answerCall(false); // rechaza la llamada entrante (486)
+			exit();
+		} else if (state == IN_CALL) {
+			commandBye();
+		} else {
+			System.out.println("Hay una operacion en curso. Teclea salir otra vez para forzar la salida.");
+		}
+	}
+
+	// Anula el registro (REGISTER con Expires: 0) y termina la aplicacion
+	private void exit() {
+		if (registerTimer != null) {
+			registerTimer.cancel();
+		}
+		try {
+			transactionLayer.register(buildRegister(0));
+		} catch (IOException e) {
+			System.err.println("No se ha podido anular el registro: " + e.getMessage());
+		}
+		System.out.println("Saliendo...");
+		System.exit(0);
 	}
 
 	// ------------------------------------------------------------------
@@ -385,7 +421,7 @@ public class UaUserLayer {
 	}
 
 	private void promptIdle() {
-		System.out.println("INVITE xxx");
+		System.out.println("INVITE xxx | salir");
 	}
 
 	private void command(String line) throws IOException {
@@ -399,6 +435,8 @@ public class UaUserLayer {
 				commandInvite(parts);
 			} else if (parts[0].equalsIgnoreCase("BYE")) {
 				commandBye();
+			} else if (parts[0].equalsIgnoreCase("salir") || parts[0].equalsIgnoreCase("exit")) {
+				commandExit();
 			} else {
 				System.out.println("Bad command");
 			}
@@ -453,41 +491,6 @@ public class UaUserLayer {
 
 		state = CALLING;
 		transactionLayer.call(inviteMessage);
-	}
-
-	// ------------------------------------------------------------------
-	// vitext (el fallo al lanzarlo no debe romper la senalizacion SIP)
-	// ------------------------------------------------------------------
-
-	private void runVitextClient() {
-		try {
-			vitextClient = Runtime.getRuntime().exec("xterm -e vitext/vitextclient -p 5000 239.1.2.3");
-		} catch (IOException e) {
-			System.err.println("No se ha podido lanzar vitextclient: " + e.getMessage());
-		}
-	}
-
-	private void stopVitextClient() {
-		if (vitextClient != null) {
-			vitextClient.destroy();
-			vitextClient = null;
-		}
-	}
-
-	private void runVitextServer() {
-		try {
-			vitextServer = Runtime.getRuntime()
-					.exec("xterm -iconic -e vitext/vitextserver -r 10 -p 5000 vitext/1.vtx 239.1.2.3");
-		} catch (IOException e) {
-			System.err.println("No se ha podido lanzar vitextserver: " + e.getMessage());
-		}
-	}
-
-	private void stopVitextServer() {
-		if (vitextServer != null) {
-			vitextServer.destroy();
-			vitextServer = null;
-		}
 	}
 
 }

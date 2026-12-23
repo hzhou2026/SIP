@@ -1,8 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
 <users>
-	<user id="sip:mario@it.uc3m.es">
-		<Servlet-class name="example.sip.MarioSIPServlet" />
+	<user id="sip:alice@SMA">
+		<Servlet-class name="example.sip.AliceSIPServlet" />
 	</user>
-	<user id="sip:fsedano@it.uc3m.es">
-		<Servlet-class name="example.sip.JaviSIPServlet" />
+	<user id="sip:dave@SMA">
+		<Servlet-class name="example.sip.RedirectSIPServlet" />
 	</user>
 </users>

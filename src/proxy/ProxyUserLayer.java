@@ -8,14 +8,22 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import mensajesSIP.BusyHereMessage;
 import mensajesSIP.InviteMessage;
 import mensajesSIP.NotFoundMessage;
 import mensajesSIP.OKMessage;
 import mensajesSIP.RegisterMessage;
+import mensajesSIP.RequestTimeoutMessage;
+import mensajesSIP.SIPMessage;
+import mensajesSIP.ServiceUnavailableMessage;
+import sipServlet.SIPServletInterface;
+import sipServlet.SipServletRequest;
+import sipServlet.UsersServletReader;
 
 public class ProxyUserLayer {
 	// Usuarios permitidos (en minusculas: la comparacion no distingue mayusculas)
-	private static final List<String> VALID_USERS = Arrays.asList("alice@sma", "bob@sma", "carol@sma");
+	private static final List<String> VALID_USERS = Arrays.asList("alice@sma", "bob@sma", "carol@sma",
+			"dave@sma", "boss@sma");
 
 	// Localizacion de un usuario registrado: contacto (ip:puerto) y marca temporal de fin de registro
 	private static class Registration {
@@ -33,8 +41,19 @@ public class ProxyUserLayer {
 
 	private ProxyTransactionLayer transactionLayer;
 
+	// URI del usuario (en minusculas) -> clase de su SIP Servlet (users.xml)
+	private final Map<String, String> servlets;
+
 	public ProxyUserLayer(int listenPort, boolean looseRouting, boolean debug)
 			throws SocketException, UnknownHostException {
+		try {
+			this.servlets = UsersServletReader.load();
+		} catch (Exception e) {
+			System.err.println("Error al cargar los SIP Servlets: " + e.getMessage());
+			System.exit(1);
+			throw new IllegalStateException(e);
+		}
+		System.out.println("SIP Servlets desplegados: " + servlets);
 		this.transactionLayer = new ProxyTransactionLayer(listenPort, looseRouting, debug, this);
 	}
 
@@ -87,31 +106,130 @@ public class ProxyUserLayer {
 		return null;
 	}
 
-	// INVITE de A: si A y B estan registrados se reenvia a B; si no, 404 a A
+	// INVITE de A: se ejecuta el Servlet (si lo hay) y se progresa o rechaza la llamada.
 	public void onInviteReceived(InviteMessage inviteMessage) throws IOException {
 		System.out.println("Received INVITE from " + inviteMessage.getFromName());
-		Registration caller = findRegistration(inviteMessage.getFromUri());
-		Registration callee = findRegistration(inviteMessage.getToUri());
+		String callerUri = inviteMessage.getFromUri();
+		String calleeUri = inviteMessage.getToUri();
 
-		if (caller == null || callee == null) {
-			System.out.println("Llamante o llamado no registrado: se responde 404 Not Found");
-			NotFoundMessage notFound = new NotFoundMessage();
-			notFound.setVias(inviteMessage.getVias());
-			notFound.setToName(inviteMessage.getToName());
-			notFound.setToUri(inviteMessage.getToUri());
-			notFound.setFromName(inviteMessage.getFromName());
-			notFound.setFromUri(inviteMessage.getFromUri());
-			notFound.setCallId(inviteMessage.getCallId());
-			notFound.setcSeqNumber(inviteMessage.getcSeqNumber());
-			notFound.setcSeqStr(inviteMessage.getcSeqStr());
-			notFound.setContact(inviteMessage.getContact());
-			notFound.setContentLength(0);
-			transactionLayer.sendFailureToA(notFound);
+		if (findRegistration(callerUri) == null) {
+			System.out.println("Llamante no registrado: se responde 404 Not Found");
+			reject(inviteMessage, 404);
 			return;
 		}
 
-		String[] contact = callee.contact.split(":");
+		// Primero el Servlet del llamado; en su defecto, el del llamante
+		String className = servlets.get(calleeUri.toLowerCase());
+		if (className == null) {
+			className = servlets.get(callerUri.toLowerCase());
+		}
+
+		String targetUri = calleeUri;
+		if (className != null) {
+			SipServletRequest request = new SipServletRequest(callerUri, calleeUri);
+			if (!invokeServlet(className, request)) {
+				reject(inviteMessage, 503);
+				return;
+			}
+			if (request.getStatusCode() != 0) {
+				reject(inviteMessage, request.getStatusCode());
+				return;
+			}
+			targetUri = request.getTarget();
+			if (targetUri == null) {
+				System.out.println("El Servlet no ha tomado ninguna decision: 503");
+				reject(inviteMessage, 503);
+				return;
+			}
+		}
+
+		Registration target = findRegistration(targetUri);
+		if (target == null) {
+			System.out.println("Destino " + targetUri + " no registrado: se responde 404 Not Found");
+			reject(inviteMessage, 404);
+			return;
+		}
+
+		inviteMessage.setDestination(targetUri);
+		String[] contact = target.contact.split(":");
 		transactionLayer.forwardInviteToB(inviteMessage, contact[0], Integer.parseInt(contact[1]));
+	}
+
+	// Carga dinamica del Servlet e invocacion de doInvite
+	private boolean invokeServlet(String className, SipServletRequest request) {
+		System.out.println("Invocando doInvite de " + className);
+		try {
+			SIPServletInterface servlet = (SIPServletInterface) Class.forName(className)
+					.getDeclaredConstructor().newInstance();
+			servlet.doInvite(request);
+		} catch (Exception | LinkageError e) {
+			System.err.println("Error al ejecutar el Servlet " + className + ": " + e);
+			return false;
+		}
+		System.out.println("Resultado de doInvite: " + (request.getStatusCode() != 0
+				? "rechazar con " + request.getStatusCode()
+				: "proxyTo " + request.getTarget()));
+		return true;
+	}
+
+	// Respuesta de error al llamante. El enunciado solo define 404, 408, 486 y 503:
+	// cualquier otro codigo pedido por un Servlet se envia como 486.
+	private void reject(InviteMessage invite, int code) throws IOException {
+		SIPMessage response;
+		if (code == 404) {
+			NotFoundMessage m = new NotFoundMessage();
+			m.setVias(invite.getVias());
+			m.setToName(invite.getToName());
+			m.setToUri(invite.getToUri());
+			m.setFromName(invite.getFromName());
+			m.setFromUri(invite.getFromUri());
+			m.setCallId(invite.getCallId());
+			m.setcSeqNumber(invite.getcSeqNumber());
+			m.setcSeqStr(invite.getcSeqStr());
+			m.setContact(invite.getContact());
+			m.setContentLength(0);
+			response = m;
+		} else if (code == 408) {
+			RequestTimeoutMessage m = new RequestTimeoutMessage();
+			m.setVias(invite.getVias());
+			m.setToName(invite.getToName());
+			m.setToUri(invite.getToUri());
+			m.setFromName(invite.getFromName());
+			m.setFromUri(invite.getFromUri());
+			m.setCallId(invite.getCallId());
+			m.setcSeqNumber(invite.getcSeqNumber());
+			m.setcSeqStr(invite.getcSeqStr());
+			m.setContentLength(0);
+			response = m;
+		} else if (code == 503) {
+			ServiceUnavailableMessage m = new ServiceUnavailableMessage();
+			m.setVias(invite.getVias());
+			m.setToName(invite.getToName());
+			m.setToUri(invite.getToUri());
+			m.setFromName(invite.getFromName());
+			m.setFromUri(invite.getFromUri());
+			m.setCallId(invite.getCallId());
+			m.setcSeqNumber(invite.getcSeqNumber());
+			m.setcSeqStr(invite.getcSeqStr());
+			m.setContentLength(0);
+			response = m;
+		} else {
+			if (code != 486) {
+				System.out.println("Codigo " + code + " no soportado: se envia 486 Busy Here");
+			}
+			BusyHereMessage m = new BusyHereMessage();
+			m.setVias(invite.getVias());
+			m.setToName(invite.getToName());
+			m.setToUri(invite.getToUri());
+			m.setFromName(invite.getFromName());
+			m.setFromUri(invite.getFromUri());
+			m.setCallId(invite.getCallId());
+			m.setcSeqNumber(invite.getcSeqNumber());
+			m.setcSeqStr(invite.getcSeqStr());
+			m.setContentLength(0);
+			response = m;
+		}
+		transactionLayer.sendFailureToA(response);
 	}
 
 	public void startListening() {

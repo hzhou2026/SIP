@@ -370,7 +370,7 @@ public class UaTransactionLayer {
 			if (route != null) {
 				// Con loose-routing el ACK lleva Route y pasa por el proxy
 				ack.setRoute(route);
-				String[] target = route.split(":");
+				String[] target = route.trim().split(";")[0].split(":"); // sin el parametro ;lr
 				transportLayer.send(ack, target[0], Integer.parseInt(target[1]));
 			} else {
 				// Sin loose-routing el ACK al 200 OK va extremo a extremo, al Contact del llamado

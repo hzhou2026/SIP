@@ -225,7 +225,7 @@ public class ProxyTransactionLayer {
 		portB = port;
 		invite.addVia(myVia);
 		if (looseRouting) {
-			invite.setRecordRoute(myVia);
+			invite.setRecordRoute(myVia + ";lr"); // ;lr: loose routing (RFC 3261)
 		}
 		invite.setMaxForwards(invite.getMaxForwards() - 1);
 		inviteB = invite;
