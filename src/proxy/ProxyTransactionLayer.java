@@ -45,6 +45,7 @@ public class ProxyTransactionLayer {
 	private ProxyTransportLayer transportLayer;
 	private boolean looseRouting;
 	private String myVia;
+	private final int myPort;
 
 	// Contexto de transaccion B en estado COMPLETED (por si A termina antes que B)
 	private static class CompletedBTransaction {
@@ -83,6 +84,7 @@ public class ProxyTransactionLayer {
 		this.userLayer = userLayer;
 		this.looseRouting = looseRouting;
 		this.transportLayer = new ProxyTransportLayer(listenPort, debug, this);
+		this.myPort = listenPort;
 		this.myVia = FindMyIPv4.findMyIPv4Address().getHostAddress() + ":" + listenPort;
 	}
 
@@ -228,6 +230,9 @@ public class ProxyTransactionLayer {
 	public synchronized void forwardInviteToB(InviteMessage invite, String address, int port) throws IOException {
 		addressB = address;
 		portB = port;
+		// IP por la que se llega al llamante; si esta en esta maquina (loopback), al llamado
+		String remote = addressA.startsWith("127.") ? addressB : addressA;
+		myVia = FindMyIPv4.findMyIPv4Address(remote).getHostAddress() + ":" + myPort;
 		invite.addVia(myVia);
 		if (looseRouting) {
 			invite.setRecordRoute(myVia + ";lr"); // ;lr: loose routing (RFC 3261)

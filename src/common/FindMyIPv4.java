@@ -93,6 +93,29 @@ public class FindMyIPv4 {
 		throw new UnknownHostException("No se ha encontrado ninguna direccion IPv4 valida");
 	}
 
+	/**
+	 * Direccion IPv4 a anunciar cuando se conoce el otro extremo (el proxy para un
+	 * UA): la de la interfaz por la que el sistema llega a el. Si se ha forzado con
+	 * sip.ip / SIP_IP, o el otro extremo es esta misma maquina por loopback, se usa
+	 * el criterio general.
+	 */
+	public static Inet4Address findMyIPv4Address(String remoteHost) throws SocketException, UnknownHostException {
+		String forced = System.getProperty("sip.ip", System.getenv("SIP_IP"));
+		if (forced == null || forced.isEmpty()) {
+			// connect() sobre UDP no envia nada: solo consulta la tabla de rutas
+			try (DatagramSocket socket = new DatagramSocket()) {
+				socket.connect(InetAddress.getByName(remoteHost), 5060);
+				InetAddress addr = socket.getLocalAddress();
+				if (addr instanceof Inet4Address && !addr.isAnyLocalAddress() && !addr.isLoopbackAddress()) {
+					return (Inet4Address) addr;
+				}
+			} catch (java.io.UncheckedIOException e) {
+				System.err.println("Sin ruta hacia " + remoteHost + ": " + e.getMessage());
+			}
+		}
+		return findMyIPv4Address();
+	}
+
 	// Interfaces que no son de la red real (docker, VMs, tuneles...)
 	private static boolean isVirtualName(String name) {
 		String s = name.toLowerCase();

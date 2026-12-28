@@ -80,8 +80,12 @@ public class ProxyUserLayer {
 		}
 
 		long expires = Long.parseLong(registerMessage.getExpires());
-		registrations.put(user, new Registration(registerMessage.getContact(),
-				System.currentTimeMillis() + expires * 1000));
+		Registration current = registrations.get(user);
+		// Un terminal antiguo no puede anular (Expires: 0) el registro de otro mas reciente
+		if (expires > 0 || current == null || current.contact.equals(registerMessage.getContact())) {
+			registrations.put(user, new Registration(registerMessage.getContact(),
+					System.currentTimeMillis() + expires * 1000));
+		}
 
 		OKMessage ok = new OKMessage();
 		ok.setVias(registerMessage.getVias());

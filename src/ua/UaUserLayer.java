@@ -35,7 +35,7 @@ public class UaUserLayer {
 
 	private UaTransactionLayer transactionLayer;
 
-	private String myAddress = FindMyIPv4.findMyIPv4Address().getHostAddress();
+	private String myAddress; // IP anunciada en Via, Contact y SDP
 	private int rtpPort;
 	private int listenPort;
 
@@ -54,6 +54,7 @@ public class UaUserLayer {
 	// Datos de la llamada actual
 	private boolean isCaller; // true: llamante; false: llamado
 	private String callId;
+	private int nextCSeq = 1; // CSeq del proximo INVITE (avanza de 2 en 2: INVITE y BYE)
 	private int callCSeq; // CSeq del INVITE; el BYE usa callCSeq + 1
 	private String peerName;
 	private String peerUri;
@@ -65,6 +66,8 @@ public class UaUserLayer {
 
 	public UaUserLayer(String userName, String domain, int listenPort, String proxyAddress, int proxyPort,
 			boolean debug, int registerTime) throws SocketException, UnknownHostException {
+		this.myAddress = FindMyIPv4.findMyIPv4Address(proxyAddress).getHostAddress();
+		System.out.println("IP anunciada en los mensajes SIP: " + myAddress);
 		this.userName = userName;
 		this.domain = domain;
 		this.registerTime = registerTime;
@@ -491,7 +494,8 @@ public class UaUserLayer {
 
 		isCaller = true;
 		callId = UUID.randomUUID().toString();
-		callCSeq = 1;
+		callCSeq = nextCSeq;
+		nextCSeq += 2;
 		peerName = destination;
 		peerUri = "sip:" + destination + "@" + domain;
 
